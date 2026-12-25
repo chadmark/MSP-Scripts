@@ -4,7 +4,7 @@
 
 .DESCRIPTION
     Downloads (if needed) the WizTree portable build, runs its command-line CSV export against the
-    drive(s) selected via Ninja script variables, filters to folders over 1 GB, and writes the top 25
+    drive(s) selected via the ScanC/ScanD/ScanE/ScanF Ninja checkbox variables, filters to folders over 1 GB, and writes the top 25
     largest folders plus total scan time to a custom field.
 
     Requires a valid WizTree commercial license (Supporter Code / Enterprise) covering this business
@@ -14,20 +14,28 @@
 
 .NOTES
     Author          : Chad
-    Last Edit       : 09-17-2026
+    Last Edit       : 12-15-2026
     GitHub Path     : MSP-Scripts/NinjaOne/Disk/ninja_wiztree_largest_folders.ps1
     Environment     : NinjaOne (PowerShell script deployment)
     Requires        : Windows PowerShell 5.1+; outbound HTTPS to diskanalyzer.com on first run per device; licensed WizTree install
-    Version         : 1.0
+    Version         : 1.1
     Ninja Note      : Script Variables -
-                        ScanDrives (Text)  - Comma-separated drive letters to scan, e.g. "C" or "C,D,E". Blank defaults to "C".
-                        ScanDepth  (Text)  - Max folder depth passed to WizTree's /exportmaxdepth. Blank or invalid defaults to 5.
+                        ScanC      (Checkbox) - Scan the C: drive. Default checked.
+                        ScanD      (Checkbox) - Scan the D: drive.
+                        ScanE      (Checkbox) - Scan the E: drive.
+                        ScanF      (Checkbox) - Scan the F: drive.
+                                                If no drive box is checked, the script falls back to C.
+                                                A checked drive that doesn't exist on the device is skipped.
+                        ScanDepth  (Text)     - Max folder depth passed to WizTree's /exportmaxdepth. Blank or invalid defaults to 5.
                        Writes results to custom field: Treesize (plain Text/MultiLine field type) -
                        same field as ninja_du_largest_folders.ps1. Since both scripts share this field,
                        don't run them back-to-back on the same device if you want to compare outputs -
                        whichever runs last overwrites the field.
 
 .CHANGELOG
+    1.1 - 12-15-2026 - Replaced ScanDrives text variable with ScanC/ScanD/ScanE/ScanF checkbox
+                        variables so drives C through F can be picked at run time. No boxes
+                        checked falls back to C.
     1.0 - 09-17-2026 - Initial release. WizTree command-line CSV export, folders only, sorted by
                         allocated size, depth-limited via ScanDrives/ScanDepth Ninja variables.
                         Writes top 25 largest folders + scan time to Treesize custom field.
@@ -45,18 +53,24 @@
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 # ---- Ninja variables ----------------------------------------------------
-$RawDrives = $env:ScanDrives
-$RawDepth  = $env:ScanDepth
+$RawDepth = $env:ScanDepth
 
-if ([string]::IsNullOrWhiteSpace($RawDrives)) {
-    $DriveLetters = @('C')
-} else {
-    $DriveLetters = $RawDrives -split ',' | ForEach-Object { $_.Trim().TrimEnd(':','\') } | Where-Object { $_ -match '^[A-Za-z]$' }
-    if (-not $DriveLetters) {
-        Write-Host "ScanDrives value '$RawDrives' had no valid drive letters - defaulting to C"
-        $DriveLetters = @('C')
-    }
+# Ninja checkbox variables arrive as the strings "true" / "false"
+$DriveSelections = [ordered]@{
+    'C' = $env:ScanC
+    'D' = $env:ScanD
+    'E' = $env:ScanE
+    'F' = $env:ScanF
 }
+
+$DriveLetters = @($DriveSelections.Keys | Where-Object { $DriveSelections[$_] -eq 'true' })
+
+if ($DriveLetters.Count -eq 0) {
+    Write-Host "No drive checkboxes selected - defaulting to C"
+    $DriveLetters = @('C')
+}
+
+Write-Host "Drives selected: $($DriveLetters -join ', ')"
 
 $Depth = 5
 if (-not [string]::IsNullOrWhiteSpace($RawDepth)) {

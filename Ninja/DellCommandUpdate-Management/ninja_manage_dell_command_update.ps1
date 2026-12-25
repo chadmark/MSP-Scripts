@@ -9,7 +9,7 @@
 .PARAMETER DestinationFolderPath
     Enter the folder path to use for any output files. The folder will be created if it does not already exist. If the path cannot be created or no path is entered, $env:ProgramData\Dell\UpdateService will be used instead.
 .PARAMETER InstallDCUAndRequiredDotNetRuntimeIfNeeded
-    Install Dell Command Update and the required .NET Desktop Runtime if they are not already installed. DCU 5.7.1 requires .NET Desktop Runtime 10.0.8 or later.
+    Install Dell Command Update and the required .NET Desktop Runtime if they are not already installed. DCU 5.7.1+ requires .NET Desktop Runtime 10.0.8 or later. Also installs that runtime before a DCU self-update when DCU is already installed on an older runtime (e.g. 5.7.0 on .NET 8).
 .PARAMETER SortUpdatesBy
     When reporting on available updates, choose what to sort the list by. This applies to the activity feed output, WYSIWYG custom field, and multiline custom field.
 .PARAMETER WysiwygCustomFieldName
@@ -144,11 +144,11 @@
 
 .NOTES
     Author          : Chad
-    Last Edit       : 08-21-2026
+    Last Edit       : 12-16-2026
     GitHub          : https://github.com/chadmark/MSP-Scripts/blob/main/ninja/DellCommandUpdate-Management/ninja_manage_dell_command_update.ps1
     Environment     : NinjaOne RMM, Dell Windows 10/11 endpoints
     Requires        : Run as SYSTEM; local admin rights; internet access to Dell catalog endpoints
-    Version         : 1.0
+    Version         : 1.1
     Original Author : NinjaOne (built-in RMM script catalog — "Manage Dell Command Update")
     Original Link   : Not publicly hosted; sourced from the NinjaOne in-product script library, not a public repo
     Ninja Note      : Script variables — see README.md in this folder for full setup
@@ -166,6 +166,13 @@
                             catalog/download scan failures, with failed-attempt log preservation
                           - Added file hash and digital signature verification for all downloaded installers
                           - Renamed restart option to suspend BitLocker when detected, before rebooting
+    1.1 - 12-16-2026 - Fixed DCU self-update failing with DEP_HARD_ERROR (exit 4) when DCU is already installed
+                        on .NET 8: the .NET Desktop Runtime 10.0.8+ check now also runs before installing a DCU
+                        self-update (Universal or Classic package), and installs the runtime when InstallDCUAndRequiredDotNetRuntimeIfNeeded is
+                        selected (skips the self-update with a warning otherwise). Moved .NET check/install into
+                        Test-DotNet10DesktopRuntime and Install-DotNet10DesktopRuntime functions.
+                      - Before scanning, sets DellClientManagementService to Automatic and starts it if stopped
+                        (replaces the separate ninja_Start_DellClientManagementService script for this purpose).
 .LINK
     https://github.com/chadmark/MSP-Scripts
 #>
@@ -1384,6 +1391,128 @@ begin {
         }
     }
 
+    function Test-DotNet10DesktopRuntime {
+        [CmdletBinding()]
+        param (
+            [Parameter()]
+            [version]$MinimumVersion = [version]"10.0.8"
+        )
+
+        # Returns $True if a 64-bit .NET Desktop Runtime 10.x at or above the minimum version is installed
+        $DotNetPath = "$env:ProgramFiles\dotnet\shared\Microsoft.WindowsDesktop.App\"
+        if (-not (Test-Path -Path $DotNetPath)) {
+            return $False
+        }
+
+        try {
+            $VersionFolders = Get-ChildItem -Path $DotNetPath -Directory -ErrorAction Stop
+        }
+        catch {
+            throw "Failed to retrieve .NET Desktop Runtime versions from path '$DotNetPath': $($_.Exception.Message)"
+        }
+
+        $Found = $False
+        foreach ($Folder in $VersionFolders) {
+            # Skip empty version folders (leftovers from uninstalls)
+            $ChildItems = Get-ChildItem -Path $Folder.FullName -ErrorAction SilentlyContinue
+            if (-not $ChildItems) {
+                continue
+            }
+
+            # Cast the folder name to a [version], skipping anything that is not a clean version (e.g. previews)
+            $Version = $null
+            if (-not [version]::TryParse($Folder.Name, [ref]$Version)) {
+                Write-Host -Object "[Warning] Skipping .NET Desktop Runtime folder '$($Folder.Name)' because it is not a valid version."
+                continue
+            }
+
+            # Dell Command Update 5.7.1+ requires a 10.x version of the .NET Desktop Runtime, minimum version 10.0.8
+            if ($Version.Major -eq 10 -and $Version -ge $MinimumVersion) {
+                Write-Host -Object "[Info] Detected .NET Desktop Runtime version $Version installed at '$($Folder.FullName)'."
+                $Found = $True
+            }
+        }
+
+        return $Found
+    }
+
+    function Install-DotNet10DesktopRuntime {
+        [CmdletBinding()]
+        param (
+            [Parameter(Mandatory = $True)]
+            [string]$WorkingFolder
+        )
+
+        # Downloads, verifies (SHA512 + Microsoft signature) and installs the latest .NET Desktop Runtime 10 (x64).
+        # Throws on any failure so the caller decides whether to exit or skip.
+        $LatestDotNetInfo = Get-DotNet10LatestVersion -ErrorAction Stop
+
+        $DotNetDesktop64BitInstaller = $LatestDotNetInfo.DownloadURL
+        $DotNetDesktop64BitVersion = $LatestDotNetInfo.Version
+        $DotNetDesktop64BitInstallerFilePath = "$WorkingFolder\DotNetDesktop64BitInstaller.exe"
+        $DotNetDesktop64BitLogPath = "$WorkingFolder\DotNetDesktop64BitInstallerLog.log"
+
+        if (-not $DotNetDesktop64BitInstaller -or -not $LatestDotNetInfo.Hash) {
+            throw "The .NET 10 releases data did not include an x64 Windows Desktop Runtime installer URL and hash."
+        }
+
+        # Download the .NET Desktop Runtime installer
+        Write-Host -Object "[Info] Downloading the .NET Desktop Runtime $DotNetDesktop64BitVersion installer to '$DotNetDesktop64BitInstallerFilePath'."
+        Invoke-Download -URL "$DotNetDesktop64BitInstaller" -Path "$DotNetDesktop64BitInstallerFilePath" -UserAgent "Chrome" -Attempts 3 -SkipSleep -Overwrite -Quiet -ErrorAction Stop | Out-Null
+
+        # Verify the SHA512 hash of the downloaded installer
+        $DownloadedDotNetSha512Hash = (Get-FileHash -Path "$DotNetDesktop64BitInstallerFilePath" -Algorithm SHA512 -ErrorAction Stop).Hash
+        $ExpectedDotNetSha512Hash = $LatestDotNetInfo.Hash
+        if ($DownloadedDotNetSha512Hash -ne $ExpectedDotNetSha512Hash) {
+            Remove-Item -Path "$DotNetDesktop64BitInstallerFilePath" -Force -ErrorAction SilentlyContinue
+            throw "The SHA512 hash of the downloaded .NET Desktop Runtime installer does not match. Expected: $ExpectedDotNetSha512Hash Actual: $DownloadedDotNetSha512Hash. The installer may be corrupted or tampered with."
+        }
+        Write-Host -Object "[Info] Successfully verified the SHA512 hash of the .NET Desktop Runtime installer."
+
+        # Verify the digital signature of the installer
+        $FileSignature = Get-AuthenticodeSignature -FilePath "$DotNetDesktop64BitInstallerFilePath" -ErrorAction Stop
+        if ($FileSignature.Status -ne "Valid") {
+            Remove-Item -Path "$DotNetDesktop64BitInstallerFilePath" -Force -ErrorAction SilentlyContinue
+            throw "The file signature of '$DotNetDesktop64BitInstallerFilePath' is $($FileSignature.Status)."
+        }
+        if ($FileSignature.SignerCertificate.IssuerName.Name -notmatch "Microsoft Corporation") {
+            Remove-Item -Path "$DotNetDesktop64BitInstallerFilePath" -Force -ErrorAction SilentlyContinue
+            throw "The file signature of '$DotNetDesktop64BitInstallerFilePath' has an issuer name of '$($FileSignature.SignerCertificate.IssuerName.Name)'. 'Microsoft Corporation' was expected."
+        }
+        if ($FileSignature.SignerCertificate.Subject -notmatch "Microsoft Corporation") {
+            Remove-Item -Path "$DotNetDesktop64BitInstallerFilePath" -Force -ErrorAction SilentlyContinue
+            throw "The file signature of '$DotNetDesktop64BitInstallerFilePath' has a subject of '$($FileSignature.SignerCertificate.Subject)'. 'Microsoft Corporation' was expected."
+        }
+        Write-Host -Object "[Info] Successfully verified the digital signature of the .NET Desktop Runtime installer."
+
+        # Install the .NET Desktop Runtime
+        Write-Host -Object "[Info] Starting the .NET Desktop Runtime $DotNetDesktop64BitVersion installer process."
+        $DotNetInstallerProcess = Start-Process -FilePath "$DotNetDesktop64BitInstallerFilePath" -ArgumentList "/install /quiet /norestart /log `"$DotNetDesktop64BitLogPath`"" -Wait -NoNewWindow -PassThru -ErrorAction Stop
+
+        if ($DotNetInstallerProcess.ExitCode -notin @(0, 3010)) {
+            # Keep the log for troubleshooting, remove only the installer
+            Remove-Item -Path "$DotNetDesktop64BitInstallerFilePath" -Force -ErrorAction SilentlyContinue
+            throw ".NET Desktop Runtime installer exited with code $($DotNetInstallerProcess.ExitCode). See the log at '$DotNetDesktop64BitLogPath'."
+        }
+
+        if ($DotNetInstallerProcess.ExitCode -eq 3010) {
+            Write-Host -Object "[Warning] .NET Desktop Runtime installation completed successfully but requested a reboot (3010). Continuing."
+        }
+
+        Write-Host -Object "[Info] Successfully installed .NET Desktop Runtime $DotNetDesktop64BitVersion.`n"
+
+        # Remove the installer and log files
+        foreach ($File in (Get-ChildItem "$WorkingFolder\DotNetDesktop64Bit*" -ErrorAction SilentlyContinue)) {
+            try {
+                Remove-Item -Path $File.FullName -Force -ErrorAction Stop
+            }
+            catch {
+                Write-Host -Object "[Warning] Failed to delete the file at '$($File.FullName)'. Please delete this file manually."
+                Write-Host -Object "[Warning] $($_.Exception.Message)"
+            }
+        }
+    }
+
     function Test-IsSystem {
         [CmdletBinding()]
         param ()
@@ -1526,174 +1655,25 @@ process {
         # If the dcu-cli.exe cannot be found and the install switch is provided, proceed to install it
         Write-Host -Object "[Info] Dell Command Update is not installed. Installing the latest version of Dell Command Update.`n"
 
-        # Define the required .NET Desktop Runtime version
-        $RequiredDotNetVersion = [version]"10.0.8"
-
-        # Define the path to check for installed 64 bit .NET Desktop Runtime versions
-        $DotNetPath = "$env:ProgramFiles\dotnet\shared\Microsoft.WindowsDesktop.App\"
-
-        # Check for installed .NET Desktop Runtime versions
-        if (Test-Path -Path $DotNetPath) {
-            try {
-                $VersionFolders = Get-ChildItem -Path $DotNetPath -Directory -ErrorAction Stop
-            }
-            catch {
-                Write-Host -Object "[Error] Failed to retrieve .NET Desktop Runtime versions from path '$DotNetPath'."
-                Write-Host -Object "[Error] $($_.Exception.Message)"
-                exit 1
-            }
-
-            foreach ($Folder in $VersionFolders) {
-                # Determine if this folder has any child items
-                try {
-                    $ChildItems = Get-ChildItem -Path $Folder.FullName -ErrorAction Stop
-                }
-                catch {
-                    Write-Host -Object "[Warning] Failed to retrieve child items from .NET Desktop Runtime version folder '$($Folder.FullName)'."
-                    Write-Host -Object "[Warning] $($_.Exception.Message)"
-                    continue
-                }
-
-                # Skip to the next folder if this one is empty
-                if (-not $ChildItems) {
-                    continue
-                }
-
-                # Retrieve the version from the folder name
-                $Version = $Folder.Name
-
-                # Cast the version string to a [version] object, skipping if there is an error converting
-                try {
-                    [version]$Version = $Version
-                }
-                catch {
-                    Write-Host -Object "[Warning] Cannot cast version '$Version' to a version object: $($_.Exception.Message)"
-                }
-
-                # Dell Command Update 5.7.1+ requires a 10.x version of the .NET Desktop Runtime, minimum version 10.0.8
-                if ($Version.Major -eq 10 -and $Version -ge $RequiredDotNetVersion) {
-                    Write-Host -Object "[Info] Detected .NET Desktop Runtime version $Version installed at '$($Folder.FullName)'."
-                    $IsDotNetInstalled = $True
-                }
-            }
+        # Dell Command Update 5.7.1+ requires .NET Desktop Runtime 10.0.8 or later (x64)
+        try {
+            $IsDotNetInstalled = Test-DotNet10DesktopRuntime -ErrorAction Stop
+        }
+        catch {
+            Write-Host -Object "[Error] $($_.Exception.Message)"
+            exit 1
         }
 
         # If the required .NET version is not installed, proceed to install it
         if (-not $IsDotNetInstalled) {
-            Write-Host -Object "[Info] Dell Command Update 5.7.1 requires .NET Desktop Runtime 10 (64-bit), version 10.0.8 or higher, but it is not installed."
+            Write-Host -Object "[Info] Dell Command Update 5.7.1+ requires .NET Desktop Runtime 10 (64-bit), version 10.0.8 or higher, but it is not installed."
             Write-Host -Object "[Info] The latest version of .NET Desktop Runtime 10 (64-bit) will be installed.`n"
 
             try {
-                $LatestDotNetInfo = Get-DotNet10LatestVersion -ErrorAction Stop
+                Install-DotNet10DesktopRuntime -WorkingFolder $DestinationFolderPath -ErrorAction Stop
             }
             catch {
-                Write-Host -Object "[Error] Failed to retrieve the latest .NET 10 version information."
-                Write-Host -Object "[Error] $($_.Exception.Message)"
-                exit 1
-            }
-
-            $DotNetDesktop64BitInstaller = $LatestDotNetInfo.DownloadURL
-            $DotNetDesktop64BitVersion = $LatestDotNetInfo.Version
-            $DotNetDesktop64BitInstallerFilePath = "$DestinationFolderPath\DotNetDesktop64BitInstaller.exe"
-
-            # Download the .NET Desktop Runtime installer
-            try {
-                Write-Host -Object "[Info] Downloading the .NET Desktop Runtime $DotNetDesktop64BitVersion installer to '$DotNetDesktop64BitInstallerFilePath'."
-                Invoke-Download -URL "$DotNetDesktop64BitInstaller" -Path "$DotNetDesktop64BitInstallerFilePath" -UserAgent "Chrome" -Attempts 3 -SkipSleep -Overwrite -Quiet -ErrorAction Stop | Out-Null
-            }
-            catch {
-                Write-Host -Object "[Error] Failed to download the .NET Desktop Runtime $DotNetDesktop64BitVersion installer."
-                Write-Host -Object "[Error] $($_.Exception.Message)"
-                exit 1
-            }
-
-            # Retrieve the SHA512 hash of the .NET installer file
-            try {
-                $DownloadedDotNetSha512Hash = (Get-FileHash -Path "$DotNetDesktop64BitInstallerFilePath" -Algorithm SHA512 -ErrorAction Stop).Hash
-            }
-            catch {
-                Write-Host -Object "[Error] Failed to compute the SHA512 hash of the downloaded .NET Desktop Runtime installer."
-                Write-Host -Object "[Error] $($_.Exception.Message)"
-                exit 1
-            }
-
-            $ExpectedDotNetSha512Hash = $LatestDotNetInfo.Hash
-
-            # Verify the hash of the downloaded .NET installer
-            if ($DownloadedDotNetSha512Hash -eq $ExpectedDotNetSha512Hash) {
-                Write-Host -Object "[Info] Successfully verified the SHA512 hash of the .NET Desktop Runtime installer."
-            }
-            else {
-                Write-Host -Object "[Error] The SHA512 hash of the downloaded .NET Desktop Runtime installer does not match the expected value."
-                Write-Host -Object "[Error] Expected: $ExpectedDotNetSha512Hash"
-                Write-Host -Object "[Error] Actual:   $DownloadedDotNetSha512Hash"
-                Write-Host -Object "[Error] The installer may be corrupted or tampered with. Aborting installation."
-                exit 1
-            }
-
-            # Verify the digital signature of the .NET installer
-            try {
-                $FileSignature = Get-AuthenticodeSignature -FilePath "$DotNetDesktop64BitInstallerFilePath" -ErrorAction Stop
-            }
-            catch {
-                Write-Host -Object "[Error] $($_.Exception.Message)"
-                Write-Host -Object "[Error] Failed to check the file signature of '$DotNetDesktop64BitInstallerFilePath'."
-                exit 1
-            }
-
-            # Validate the signature status and issuer
-            if ($FileSignature.Status -ne "Valid") {
-                Write-Host -Object "[Error] The file signature of '$DotNetDesktop64BitInstallerFilePath' is $($FileSignature.Status)."
-                exit 1
-            }
-
-            if ($FileSignature.SignerCertificate.IssuerName.Name -notmatch "Microsoft Corporation") {
-                Write-Host -Object "[Error] The file signature of '$DotNetDesktop64BitInstallerFilePath' has an issuer name of '$($FileSignature.SignerCertificate.IssuerName.Name)'."
-                Write-Host -Object "[Error] 'Microsoft Corporation' was expected."
-                exit 1
-            }
-
-            if ($FileSignature.SignerCertificate.Subject -notmatch "Microsoft Corporation") {
-                Write-Host -Object "[Error] The file signature of '$DotNetDesktop64BitInstallerFilePath' has a subject of '$($FileSignature.SignerCertificate.Subject)'."
-                Write-Host -Object "[Error] 'Microsoft Corporation' was expected."
-                exit 1
-            }
-
-            Write-Host "[Info] Successfully verified the digital signature of the .NET Desktop Runtime installer."
-
-            # Install the .NET Desktop Runtime
-            try {
-                Write-Host -Object "[Info] Starting the .NET Desktop Runtime $DotNetDesktop64BitVersion installer process."
-                $DotNetInstallerProcess = Start-Process -FilePath "$DotNetDesktop64BitInstallerFilePath" -ArgumentList "/install /quiet /norestart /log `"$DestinationFolderPath\DotNetDesktop64BitInstallerLog.log`"" -Wait -NoNewWindow -PassThru -ErrorAction Stop
-
-                if ($DotNetInstallerProcess.ExitCode -notin @(0, 3010)) {
-                    Write-Host -Object "[Error] .NET Desktop Runtime installer exited with code $($DotNetInstallerProcess.ExitCode)."
-                    Write-Host -Object "[Error] Please see the error log at '$DestinationFolderPath\DotNetDesktop64BitInstallerLog.log' for more information."
-                    exit 1
-                }
-
-                if ($DotNetInstallerProcess.ExitCode -eq 3010) {
-                    Write-Host -Object "[Warning] .NET Desktop Runtime installation completed successfully but requested a reboot (3010). Continuing with DCU installation."
-                }
-
-                Write-Host -Object "[Info] Successfully installed .NET Desktop Runtime $DotNetDesktop64BitVersion.`n"
-
-                # Retrieve the files to be removed (installer and log files)
-                $FilesToRemove = Get-ChildItem $DestinationFolderPath\DotNetDesktop64Bit* -ErrorAction SilentlyContinue
-
-                # Remove each file individually to handle any errors
-                foreach ($file in $filesToRemove) {
-                    try {
-                        Remove-Item -Path $file.FullName -Force -ErrorAction Stop
-                    }
-                    catch {
-                        Write-Host -Object "[Warning] Failed to delete the file at '$($file.FullName)'. Please delete this file manually."
-                        Write-Host -Object "[Warning] $($_.Exception.Message)"
-                    }
-                }
-            }
-            catch {
-                Write-Host -Object "[Error] Failed to start the .NET Desktop Runtime $DotNetDesktop64BitVersion installer."
+                Write-Host -Object "[Error] Failed to install .NET Desktop Runtime 10 (64-bit)."
                 Write-Host -Object "[Error] $($_.Exception.Message)"
                 exit 1
             }
@@ -1901,6 +1881,43 @@ process {
     }
     else {
         Write-Host -Object "[Info] Randomized start delay is disabled."
+    }
+    #endregion
+
+    #region Ensure Dell Client Management Service is enabled and running
+    # DCU scans depend on this service. It has been found disabled/stopped on some endpoints, and the
+    # CLI scan path only calls Restart-Service, which fails if the service is Disabled.
+    $DCMServiceName = "DellClientManagementService"
+    $DCMService = Get-Service -Name $DCMServiceName -ErrorAction SilentlyContinue
+
+    if (-not $DCMService) {
+        Write-Host -Object "[Warning] The Dell Client Management Service ($DCMServiceName) was not found. Continuing; the scan may fail if DCU requires it.`n"
+    }
+    else {
+        if ($DCMService.StartType -ne "Automatic") {
+            try {
+                Set-Service -Name $DCMServiceName -StartupType Automatic -ErrorAction Stop
+                Write-Host -Object "[Info] Changed the Dell Client Management Service startup type from '$($DCMService.StartType)' to 'Automatic'."
+            }
+            catch {
+                Write-Host -Object "[Warning] Failed to set the Dell Client Management Service startup type to Automatic."
+                Write-Host -Object "[Warning] $($_.Exception.Message)"
+            }
+        }
+
+        $DCMService.Refresh()
+        if ($DCMService.Status -ne "Running") {
+            try {
+                Write-Host -Object "[Info] The Dell Client Management Service is '$($DCMService.Status)'. Starting it."
+                Start-Service -Name $DCMServiceName -ErrorAction Stop
+                $DCMService.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Running, [TimeSpan]::FromSeconds(75))
+                Write-Host -Object "[Info] The Dell Client Management Service is running.`n"
+            }
+            catch {
+                Write-Host -Object "[Warning] The Dell Client Management Service did not reach a Running state within 75 seconds. Continuing; the scan may fail."
+                Write-Host -Object "[Warning] $($_.Exception.Message)`n"
+            }
+        }
     }
     #endregion
 
@@ -2157,6 +2174,41 @@ process {
                     $Result = $null
 
                     Write-Host "[Info] Working on the '$UpdateName' update."
+
+                    # DCU 5.7.1+ self-updates require .NET Desktop Runtime 10.0.8+ (x64). The fresh-install branch
+                    # handles this when DCU is missing; this covers DCU already being installed on an older runtime.
+                    # Matches both "Dell Command | Update" (Classic) and "Dell Command | Update Windows Universal Application"
+                    if ($UpdateName -match '^Dell Command \| Update\b') {
+                        try {
+                            $DCUDotNetReady = Test-DotNet10DesktopRuntime -ErrorAction Stop
+                        }
+                        catch {
+                            Write-Host -Object "[Warning] $($_.Exception.Message)"
+                            $DCUDotNetReady = $False
+                        }
+
+                        if (-not $DCUDotNetReady) {
+                            if ($InstallDCUAndRequiredDotNetRuntimeIfNeeded) {
+                                Write-Host -Object "[Info] This Dell Command Update version requires .NET Desktop Runtime 10 (64-bit), version 10.0.8 or higher, but it is not installed."
+                                Write-Host -Object "[Info] Installing the latest .NET Desktop Runtime 10 (64-bit) before updating Dell Command Update.`n"
+                                try {
+                                    Install-DotNet10DesktopRuntime -WorkingFolder $DestinationFolderPath -ErrorAction Stop
+                                }
+                                catch {
+                                    Write-Host -Object "[Error] Failed to install .NET Desktop Runtime 10 (64-bit). The '$UpdateName' update will not be installed."
+                                    Write-Host -Object "[Error] $($_.Exception.Message)"
+                                    $FailedUpdates.Add($PackageID)
+                                    $ExitCode = 1
+                                    continue
+                                }
+                            }
+                            else {
+                                Write-Host -Object "[Warning] Skipping '$UpdateName': it requires .NET Desktop Runtime 10.0.8+ (64-bit), which is not installed."
+                                Write-Host -Object "[Warning] Select 'Install DCU And Required Dot Net Runtime If Needed' to install the runtime and this update automatically.`n"
+                                continue
+                            }
+                        }
+                    }
 
                     # Download the update
                     try {
