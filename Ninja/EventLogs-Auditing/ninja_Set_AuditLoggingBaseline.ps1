@@ -26,7 +26,7 @@
       7. Reports how many days each key log currently holds and a projected coverage at its
          new size, so noisy servers can be tuned with securityLogSizeMB.
 
-    auditOnly mode changes nothing and reports COMPLIANT or DRIFT (exit 1 on drift), so the
+    auditOnly mode makes no configuration changes and reports COMPLIANT or DRIFT (exit 1 on drift), so the
     same script can run weekly as a drift check.
 
     Domain-joined machines: if any GPO applies Advanced Audit Policy, Windows clears local
@@ -35,11 +35,11 @@
 
 .NOTES
     Author:      Chad Markley / Markley Technologies
-    Last Edit:   12-24-2026
-    GitHub:      MSP-Scripts/ninja/ninja_Set_AuditLoggingBaseline.ps1
+    Last Edit:   12-26-2026
+    GitHub:      MSP-Scripts/Ninja/EventLogs-Auditing/ninja_Set_AuditLoggingBaseline.ps1
     Environment: NinjaOne RMM, runs as SYSTEM
     Requires:    Windows 10/11 or Server 2016+ (2012 R2 best effort), Windows PowerShell 5.1
-    Version:     1.1
+    Version:     1.2
     Ninja Note:  Script variables (all optional):
                    auditOnly          (Checkbox)   - report only, no changes. Default unchecked.
                    roleOverride       (Drop-down)  - Auto | Workstation | Server | DomainController.
@@ -50,12 +50,16 @@
                    auditFirewallDrops (Checkbox)   - logs blocked connections (5157) via Filtering
                                                      Platform Connection = Failure. Default unchecked.
                    statusFieldName    (String)     - Text custom field for the one-line result,
-                                                     e.g. auditBaselineStatus.
+                                                     e.g. eventLoggingStatus.
                    htmlFieldName      (String)     - WYSIWYG custom field for the HTML report,
-                                                     e.g. devhtml (htmlfield at City of Colton).
-                 Run As: System. Timeout: 5 minutes.
+                                                     e.g. eventLoggingConfigurationReport.
+                 Run As: System. 64-bit Windows PowerShell 5.1. Timeout: 5 minutes.
+                 Usage: Run with auditOnly checked for compliance/drift checks; uncheck to
+                        apply the baseline on workstations and member servers. On DCs managed
+                        by the audit baseline GPO, use auditOnly to verify for drift.
 
 .CHANGELOG
+    1.2 - 12-26-2026 - Fixed role-specific event log indexing and Task Scheduler enable flag; added version reporting to console and status/HTML reports, including failure status.
     1.1 - 12-24-2026 - An unhandled error now reports the script line, the code on that line,
                        the exception type and the steps completed before it, in the output and
                        in the status field. Fixed "Specified cast is not valid." on domain
@@ -210,6 +214,7 @@ function Get-LogCoverage {
 #endregion
 
 #region Settings
+$script:Version    = '1.2'
 $script:AuditOnly  = Get-NinjaBool   'auditOnly'          $false
 $roleOverride      = Get-NinjaString 'roleOverride'       'Auto'
 $secLogOverrideMB  = Get-NinjaInt    'securityLogSizeMB'  0
@@ -304,10 +309,11 @@ try {
     $detectedRole = switch ($os.ProductType) { 1 { 'Workstation' } 2 { 'DomainController' } default { 'Server' } }
     $role = if ($roleOverride -in 'Workstation', 'Server', 'DomainController') { $roleOverride } else { $detectedRole }
     $roleIndex = @{ 'Workstation' = 2; 'Server' = 3; 'DomainController' = 4 }[$role]
+    $logRoleIndex = @{ 'Workstation' = 1; 'Server' = 2; 'DomainController' = 3 }[$role]
     $cs = Get-CimInstance Win32_ComputerSystem
     $domainJoined = [bool]$cs.PartOfDomain
 
-    Write-Output "Audit logging baseline - $env:COMPUTERNAME | Role: $role (detected $detectedRole) | Domain joined: $domainJoined | Audit only: $($script:AuditOnly)"
+    Write-Output "Audit logging baseline v$($script:Version) - $env:COMPUTERNAME | Role: $role (detected $detectedRole) | Domain joined: $domainJoined | Audit only: $($script:AuditOnly)"
     Write-Output "OS: $($os.Caption) $($os.Version)"
     Write-Output ''
     #endregion
@@ -366,8 +372,8 @@ try {
     #region 3. Event log sizes
     foreach ($l in $logDefs) {
         $name     = $l[0]
-        $targetMB = $l[$roleIndex]
-        $enable   = [bool]$l[5]
+        $targetMB = $l[$logRoleIndex]
+        $enable   = [bool]$l[4]
         if ($name -eq 'Security' -and $secLogOverrideMB -gt 0) {
             $targetMB = [math]::Min($secLogOverrideMB, 4000)
             if ($secLogOverrideMB -gt 4000) { Add-Row 'WARN' 'Event log' $name "securityLogSizeMB $secLogOverrideMB capped at 4000" }
@@ -509,7 +515,7 @@ try {
               elseif ($script:Changed -gt 0) { 'APPLIED' }
               else { 'COMPLIANT' }
     $stamp   = Get-Date -Format 'MM-dd-yyyy HH:mm'
-    $summary = "Result: $result | Role: $role | Audit: $auditOk/$auditCount | Changed: $($script:Changed) | Drift: $($script:Drift) | Failed: $($script:Failed) | 4688: $test4688 | Security coverage: $secCovText | $stamp"
+    $summary = "Result: $result | Role: $role | Audit: $auditOk/$auditCount | Changed: $($script:Changed) | Drift: $($script:Drift) | Failed: $($script:Failed) | 4688: $test4688 | Security coverage: $secCovText | $stamp | Version: v$($script:Version)"
 
     Write-Output $summary
     Write-Output ''
@@ -545,7 +551,7 @@ catch {
     $where = "line $($_.InvocationInfo.ScriptLineNumber)"
     $code  = "$($_.InvocationInfo.Line)".Trim()
     if ($code.Length -gt 120) { $code = $code.Substring(0, 120) + '...' }
-    Write-Output "Result: FAILED | Unhandled error at $where : $($_.Exception.Message)"
+    Write-Output "Result: FAILED | Unhandled error at $where : $($_.Exception.Message) | Version: v$($script:Version)"
     Write-Output "Code: $code"
     Write-Output "Exception: $($_.Exception.GetType().FullName)"
     if ($script:Rows.Count) {
@@ -553,6 +559,6 @@ catch {
         Write-Output 'Steps completed before the error:'
         $script:Rows | Format-Table -AutoSize -Wrap | Out-String -Width 220 | Write-Output
     }
-    Set-NinjaField -Name $statusFieldName -Value "Result: FAILED | $($_.Exception.Message) ($where) | $(Get-Date -Format 'MM-dd-yyyy HH:mm')" -Purpose 'status line'
+    Set-NinjaField -Name $statusFieldName -Value "Result: FAILED | $($_.Exception.Message) ($where) | $(Get-Date -Format 'MM-dd-yyyy HH:mm') | Version: v$($script:Version)" -Purpose 'status line'
     exit 1
 }
