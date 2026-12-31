@@ -166,8 +166,11 @@ shows the old size until one of these happens:
 
 This GPO is for domain controllers only. Member servers are handled by
 `ninja_Set_AuditLoggingBaseline.ps1` directly, as long as no GPO on their OU sets smaller
-event log sizes (check 2). If one does, raise the sizes in that GPO (Security 4096000 KB,
-System/Application 262144 KB) or the script's resize will be reverted at the next policy refresh.
+event log sizes (check 2). If one does, align the GPO with the member-server baseline:
+Security **2097152 KB (2048 MB)**, System/Application **262144 KB (256 MB)**. Otherwise,
+policy refresh may revert the script's resize. Existing larger logs should be preserved;
+use a higher Security log size if additional retention is required. The **4000 MB**
+Security default (4096000 KB) applies to domain controllers, not member servers.
 
 ## Rollback
 
